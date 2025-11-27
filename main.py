@@ -14,13 +14,22 @@ import uuid
 import pyotp
 from cryptography.fernet import Fernet
 
+# Carrega variáveis de ambiente do arquivo .env
+from dotenv import load_dotenv
+load_dotenv()
+
 # ---------------- CONFIG ----------------
-SECRET_KEY = "supersecretkey-change-me"
+SECRET_KEY = os.getenv("SECRET_KEY", "uma-chave-secreta-forte-para-desenvolvimento")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60
 DB_FILE = "hospital_storage.db"
 BACKUP_DIR = "backups"
-FERNET_KEY = Fernet.generate_key().decode()
+
+# A chave Fernet DEVE ser persistente. Carregue-a de uma variável de ambiente.
+# Se não existir, a aplicação irá falhar ao iniciar, o que é o comportamento desejado.
+FERNET_KEY = os.getenv("FERNET_KEY")
+if not FERNET_KEY:
+    raise ValueError("A variável de ambiente FERNET_KEY não foi definida! Gere uma com 'Fernet.generate_key().decode()' e configure-a.")
 
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/token")
@@ -33,7 +42,8 @@ app = FastAPI(title="API Segurança - Hospital", version="1.0")
 
 # ---------------- DATABASE INIT ----------------
 def init_db():
-    conn = sqlite3.connect(DB_FILE)
+    # check_same_thread=False é necessário para o FastAPI usar o SQLite.
+    conn = sqlite3.connect(DB_FILE, check_same_thread=False)
     cur = conn.cursor()
     cur.execute("""
         CREATE TABLE IF NOT EXISTS users (
@@ -103,30 +113,41 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
     to_encode.update({"exp": expire})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
-def log_audit(user: Optional[str], action: str, details: Optional[str] = None):
-    conn = sqlite3.connect(DB_FILE)
-    cur = conn.cursor()
+def get_db():
+    """Dependência do FastAPI para gerenciar conexões com o banco de dados."""
+    conn = sqlite3.connect(DB_FILE, check_same_thread=False)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+def log_audit(db: sqlite3.Connection, user: Optional[str], action: str, details: Optional[str] = None):
+    cur = db.cursor()
     cur.execute(
         "INSERT INTO audit_log VALUES (?, ?, ?, ?, ?)",
         (str(uuid.uuid4()), datetime.utcnow().isoformat(), user or "anonymous", action, details or "")
     )
-    conn.commit()
-    conn.close()
+    db.commit()
 
-async def get_current_user(token: str = Depends(oauth2_scheme)):
+async def get_current_user(token: str = Depends(oauth2_scheme), db: sqlite3.Connection = Depends(get_db)):
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Token inválido ou expirado",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         username: str = payload.get("sub")
-    except Exception:
-        raise HTTPException(status_code=401, detail="Token inválido")
+        if username is None:
+            raise credentials_exception
+    except JWTError:
+        raise credentials_exception
 
-    conn = sqlite3.connect(DB_FILE)
-    cur = conn.cursor()
+    cur = db.cursor()
     cur.execute("SELECT id, username, hashed_password, role, totp_secret, is_active FROM users WHERE username=?", (username,))
     row = cur.fetchone()
-    conn.close()
     if not row:
-        raise HTTPException(status_code=401, detail="Usuário não encontrado")
+        raise credentials_exception
     return {"id": row[0], "username": row[1], "role": row[3]}
 
 # ---------------- ROUTERS ----------------
@@ -137,56 +158,54 @@ monitor_router = APIRouter(prefix="/monitor", tags=["Monitoramento"])
 
 # ------------ AUTH -------------
 @auth_router.post("/register", status_code=201)
-def register(u: UserCreate):
-    conn = sqlite3.connect(DB_FILE)
-    cur = conn.cursor()
+def register(u: UserCreate, db: sqlite3.Connection = Depends(get_db)):
+    cur = db.cursor()
     try:
         cur.execute("INSERT INTO users VALUES (?, ?, ?, ?, ?, ?)",
                     (str(uuid.uuid4()), u.username, get_password_hash(u.password), u.role, None, 1))
-        conn.commit()
+        db.commit()
     except sqlite3.IntegrityError:
-        raise HTTPException(400, "Usuário já existe")
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Usuário já existe")
     return {"username": u.username, "role": u.role}
 
 @auth_router.post("/token", response_model=Token)
-def login(form: OAuth2PasswordRequestForm = Depends()):
-    conn = sqlite3.connect(DB_FILE)
-    cur = conn.cursor()
-    cur.execute("SELECT hashed_password FROM users WHERE username=?", (form.username,))
+def login(form: OAuth2PasswordRequestForm = Depends(), db: sqlite3.Connection = Depends(get_db)):
+    cur = db.cursor()
+    # Busca o usuário e verifica se ele está ativo
+    cur.execute("SELECT hashed_password, is_active FROM users WHERE username=?", (form.username,))
     row = cur.fetchone()
 
-    if not row or not verify_password(form.password, row[0]):
-        raise HTTPException(400, "Credenciais inválidas")
+    # Se o usuário não existe, a senha está incorreta, ou o usuário está inativo
+    if not row or not verify_password(form.password, row[0]) or not row[1]:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Credenciais inválidas")
 
     token = create_access_token({"sub": form.username})
     return {"access_token": token, "token_type": "bearer"}
 
 # ------------ CRYPTO -------------
 @crypto_router.post("/encrypt")
-def encrypt_file(req: EncryptRequest, current=Depends(get_current_user)):
+def encrypt_file(req: EncryptRequest, current=Depends(get_current_user), db: sqlite3.Connection = Depends(get_db)):
     encrypted = fernet.encrypt(req.plaintext.encode())
     file_id = str(uuid.uuid4())
 
-    conn = sqlite3.connect(DB_FILE)
-    cur = conn.cursor()
+    cur = db.cursor()
     cur.execute("INSERT INTO files VALUES (?, ?, ?, ?, ?)",
                 (file_id, current["username"], req.filename, encrypted, datetime.utcnow().isoformat()))
-    conn.commit()
+    db.commit()
 
     return {"file_id": file_id}
 
 @crypto_router.post("/decrypt")
-def decrypt_file(req: DecryptRequest, current=Depends(get_current_user)):
-    conn = sqlite3.connect(DB_FILE)
-    cur = conn.cursor()
+def decrypt_file(req: DecryptRequest, current=Depends(get_current_user), db: sqlite3.Connection = Depends(get_db)):
+    cur = db.cursor()
     cur.execute("SELECT owner, filename, encrypted_data FROM files WHERE id=?", (req.file_id,))
     row = cur.fetchone()
 
     if not row:
-        raise HTTPException(404, "Arquivo não encontrado")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Arquivo não encontrado")
 
     if row[0] != current["username"] and current["role"] != "admin":
-        raise HTTPException(403, "Sem permissão")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Sem permissão")
 
     plaintext = fernet.decrypt(row[2]).decode()
     return {"filename": row[1], "plaintext": plaintext}
@@ -195,7 +214,7 @@ def decrypt_file(req: DecryptRequest, current=Depends(get_current_user)):
 @backup_router.post("/create", response_model=BackupResponse)
 def create_backup(current=Depends(get_current_user)):
     if current["role"] != "admin":
-        raise HTTPException(403, "Somente admin")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Somente admin")
 
     ts = datetime.utcnow().strftime("%Y%m%dT%H%M%SZ")
     backup_name = f"backup_{ts}.db"
@@ -209,7 +228,7 @@ def create_backup(current=Depends(get_current_user)):
 @backup_router.get("/list")
 def list_backups(current=Depends(get_current_user)):
     if current["role"] != "admin":
-        raise HTTPException(403, "Somente admin")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Somente admin")
     return sorted(os.listdir(BACKUP_DIR))
 
 # ------------ MONITOR -------------
@@ -219,12 +238,16 @@ def health():
 
 @monitor_router.get("/audit")
 def audit(current=Depends(get_current_user)):
+    # A verificação de 'admin' já está na dependência, mas uma verificação explícita é mais clara.
     if current["role"] != "admin":
-        raise HTTPException(403, "Somente admin")
-    conn = sqlite3.connect(DB_FILE)
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Somente admin")
+    conn = sqlite3.connect(DB_FILE, check_same_thread=False)
+    conn.row_factory = sqlite3.Row # Facilita a conversão para dict
     cur = conn.cursor()
     cur.execute("SELECT * FROM audit_log ORDER BY ts DESC LIMIT 200")
-    return cur.fetchall()
+    logs = [dict(row) for row in cur.fetchall()]
+    conn.close()
+    return logs
 
 # Registrar routers no final do arquivo:
 app.include_router(auth_router)
